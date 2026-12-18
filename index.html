@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Family Locator</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div class="logo" id="logo"></div>
+    <div><h1>Family Locator</h1><p>Consent-based location sharing</p></div>
+    <span id="status" class="pill warn">Starting…</span>
+  </header>
+
+  <section class="card">
+    <h2>New share link</h2>
+    <label class="field"><span>Your name (shown to them)</span><input id="parentName" placeholder="e.g. Dad" autocomplete="off"></label>
+    <label class="field"><span>Their name</span><input id="childName" placeholder="e.g. Abdul" autocomplete="off"></label>
+    <button id="create" class="big">Create link</button>
+    <p class="hint">They'll see your name, then must tap <b>Share</b> and allow location on their phone.</p>
+  </section>
+
+  <div id="list"></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="common.js"></script>
+<script>
+document.getElementById("logo").innerHTML = PIN_SVG;
+const KEY = "fl_links2", PKEY = "fl_parent";
+const $parent = document.getElementById("parentName"), $child = document.getElementById("childName");
+const $status = document.getElementById("status"), $list = document.getElementById("list");
+$parent.value = localStorage.getItem(PKEY) || "";
+$parent.oninput = () => { localStorage.setItem(PKEY, $parent.value.trim()); refreshLinks(); };
+
+const links = () => JSON.parse(localStorage.getItem(KEY) || "[]");
+const saveLinks = l => localStorage.setItem(KEY, JSON.stringify(l));
+const state = {};   // id -> {last, es, open, map, marker}
+
+function shareUrl(l) {
+  const base = location.href.replace(/[^/]*([?#].*)?$/, "");
+  const p = new URLSearchParams({ t: l.id, n: l.name, p: $parent.value.trim() || "Your parent" });
+  return base + "share.html?" + p + "#k=" + l.key;
+}
+
+function setPill() {
+  const ids = Object.keys(state);
+  let kind = "ok", txt = "Ready";
+  if (!navigator.onLine) { kind = "err"; txt = "Offline"; }
+  else if (ids.length) {
+    if (ids.every(i => state[i].open)) txt = "Live";
+    else { kind = "warn"; txt = "Connecting…"; }
+  }
+  $status.className = "pill " + kind; $status.textContent = txt;
+}
+addEventListener("online", setPill); addEventListener("offline", setPill);
+
+function subscribe(l) {
+  const s = state[l.id];
+  if (s.es) return;
+  const es = s.es = new EventSource(RELAY + "fl-" + l.id + "/sse?since=all");
+  es.onopen = () => { s.open = true; setPill(); };
+  es.onerror = () => { s.open = false; setPill(); };
+  es.onmessage = async e => {
+    let m; try { m = JSON.parse(e.data); } catch (_) { return; }
+    if (m.event !== "message" || !m.message) return;
+    const d = await decrypt(l.key, m.message);
+    if (!d || typeof d.t !== "number") return;
+    if (s.stamp && d.t <= s.stamp) return;           // ignore older / replayed messages
+    s.stamp = d.t;
+    if (d.stop) { s.last = null; }
+    else {
+      const lat = +d.lat, lon = +d.lon;
+      if (!(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180)) return;
+      s.last = { lat, lon, acc: +d.acc || 0, t: d.t };
+    }
+    updateCard(l.id);
+  };
+}
+
+document.getElementById("create").onclick = () => {
+  const name = $child.value.trim().slice(0, 40);
+  if (!name) { $child.focus(); return; }
+  const l = links(); l.unshift({ id: newId(), key: newKey(), name }); saveLinks(l);
+  $child.value = ""; render();
+};
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+function render() {
+  Object.values(state).forEach(s => { if (s.map) { s.map.remove(); s.map = s.marker = null; } });
+  $list.innerHTML = "";
+  const ls = links();
+  if (!ls.length) $list.appendChild(el("div", "empty", "No links yet. Create one above and send it to your child."));
+  ls.forEach(l => {
+    state[l.id] = state[l.id] || { last: null, open: false };
+    const card = el("section", "card");
+    const head = el("div", "head");
+    head.append(el("div", "avatar", l.name.charAt(0).toUpperCase()), el("div", "name", l.name));
+    const chip = el("span", "pill", "Waiting"); chip.id = "chip-" + l.id; head.appendChild(chip);
+
+    const box = el("div", "linkbox"); const code = el("code", null, shareUrl(l)); code.dataset.id = l.id;
+    const copy = el("button", "sm ghost", "Copy");
+    copy.onclick = () => navigator.clipboard.writeText(shareUrl(l)).then(() => { copy.textContent = "Copied ✓"; setTimeout(() => copy.textContent = "Copy", 1500); });
+    box.append(code, copy);
+
+    const acts = el("div", "row");
+    const wa = el("a"); wa.href = "https://wa.me/?text=" + encodeURIComponent(shareUrl(l)); wa.target = "_blank"; wa.rel = "noopener";
+    wa.appendChild(el("button", "sm", "Send via WhatsApp"));
+    const del = el("button", "sm danger", "Delete");
+    del.onclick = () => {
+      if (!confirm("Delete this link?")) return;
+      if (state[l.id].es) state[l.id].es.close();
+      delete state[l.id]; saveLinks(links().filter(x => x.id !== l.id)); render(); setPill();
+    };
+    acts.append(wa, del);
+
+    const meta = el("div", "meta"); meta.id = "info-" + l.id;
+    const map = el("div", "map"); map.id = "map-" + l.id; map.hidden = true;
+    card.append(head, box, acts, meta, map);
+    $list.appendChild(card);
+    subscribe(l); updateCard(l.id);
+  });
+  setPill();
+}
+function refreshLinks() { document.querySelectorAll("code[data-id]").forEach(c => { const l = links().find(x => x.id === c.dataset.id); if (l) c.textContent = shareUrl(l); }); }
+
+function updateCard(id) {
+  const s = state[id], info = document.getElementById("info-" + id), mapEl = document.getElementById("map-" + id), chip = document.getElementById("chip-" + id);
+  if (!s || !info) return;
+  if (!s.last) { info.textContent = "No location shared yet."; mapEl.hidden = true; chip.className = "pill"; chip.textContent = "Waiting"; return; }
+  const { lat, lon, acc, t } = s.last, fresh = Date.now() - t < 150000;
+  chip.className = "pill " + (fresh ? "ok" : "warn"); chip.textContent = fresh ? "Live" : "Last seen";
+  info.textContent = "";
+  info.append("Updated " + timeAgo(t) + " · accuracy ±" + Math.round(acc) + " m · ");
+  const a = el("a", null, "Open in Google Maps"); a.href = "https://www.google.com/maps?q=" + lat + "," + lon; a.target = "_blank"; a.rel = "noopener";
+  info.appendChild(a);
+  mapEl.hidden = false;
+  if (!s.map) {
+    s.map = L.map(mapEl).setView([lat, lon], 16);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap" }).addTo(s.map);
+    s.marker = L.marker([lat, lon]).addTo(s.map);
+  } else { s.map.invalidateSize(); s.marker.setLatLng([lat, lon]); s.map.setView([lat, lon]); }
+}
+
+render();
+setInterval(() => Object.keys(state).forEach(updateCard), 20000);
+</script>
+</body>
+</html>
