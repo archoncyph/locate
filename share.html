@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Share my location</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap share">
+  <div class="pin" id="pin"></div>
+  <h2 id="hi"></h2>
+  <p class="lead"><b id="who"></b> would like to see where you are.</p>
+  <p class="note">Tap the button and your phone will ask for permission. Your location is only shared while this page is open, and you can stop any time.</p>
+
+  <div class="stack">
+    <button id="go" class="big">Share my location</button>
+    <button id="stop" class="big ghost" hidden>Stop sharing</button>
+    <button id="wa" class="ghost" hidden>Send my location by WhatsApp instead</button>
+  </div>
+  <div class="status"><span id="state" class="pill" hidden></span></div>
+  <p id="msg" class="small"></p>
+</div>
+
+<script src="common.js"></script>
+<script>
+const q = new URLSearchParams(location.search);
+const id = q.get("t") || "";
+const key = new URLSearchParams(location.hash.slice(1)).get("k") || "";
+document.getElementById("pin").innerHTML = PIN_SVG;
+document.getElementById("hi").textContent = "Hi " + (q.get("n") || "there") + " 👋";
+document.getElementById("who").textContent = (q.get("p") || "Someone").slice(0, 40);
+
+const $ = i => document.getElementById(i);
+const go = $("go"), stop = $("stop"), wa = $("wa"), st = $("state"), msg = $("msg"), pin = $("pin");
+let watchId = null, wake = null, lastPos = null, lastSent = 0, sentPos = null, busy = false, sharing = false;
+
+function pill(kind, text) { st.hidden = false; st.className = "pill " + kind; st.textContent = text; }
+
+if (!ID_RE.test(id) || !KEY_RE.test(key) || !crypto.subtle) {
+  go.hidden = true; msg.textContent = "This link isn't valid. Ask for a new one.";
+}
+
+async function send(p, extra) {
+  if (busy) return; busy = true;
+  const now = Date.now();
+  try {
+    const body = extra || { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy || 0, t: now };
+    if (extra) body.t = now;
+    await publish(id, await encrypt(key, body));
+    if (!extra) { lastSent = now; sentPos = p; pill("ok", "Sent " + new Date(now).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })); }
+  } catch (e) { pill("warn", "Couldn't send — retrying"); }
+  busy = false;
+}
+
+function onPos(p) {
+  lastPos = p;
+  if (!sharing) {
+    sharing = true; go.hidden = true; stop.hidden = false; wa.hidden = false; pin.classList.add("live");
+    msg.textContent = "Sharing is on. Keep this page open.";
+  }
+  const now = Date.now();
+  if (now - lastSent < 5000) return;
+  const moved = sentPos ? distM(sentPos.coords.latitude, sentPos.coords.longitude, p.coords.latitude, p.coords.longitude) : Infinity;
+  if (moved >= 20 || now - lastSent >= 45000) send(p);
+}
+
+go.onclick = () => {
+  if (!navigator.geolocation) { msg.textContent = "This browser doesn't support location."; return; }
+  msg.textContent = "Waiting for permission…";
+  watchId = navigator.geolocation.watchPosition(onPos, e => {
+    msg.textContent = e.code === 1 ? "Permission denied, so nothing was shared." : "Couldn't get your location. Check GPS and try again.";
+  }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
+  if (navigator.wakeLock) navigator.wakeLock.request("screen").then(l => wake = l).catch(() => {});
+};
+
+stop.onclick = async () => {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null; sharing = false; if (wake) wake.release();
+  await send(null, { stop: true });
+  stop.hidden = true; wa.hidden = true; go.hidden = false; pin.classList.remove("live"); st.hidden = true;
+  msg.textContent = "Sharing stopped.";
+};
+
+const WA_NUMBER = "2349048417614"; // 0904 841 7614, in international format without the + or leading 0
+
+wa.onclick = () => {
+  if (!lastPos) return;
+  const u = "https://www.google.com/maps?q=" + lastPos.coords.latitude + "," + lastPos.coords.longitude;
+  window.open("https://wa.me/" + WA_NUMBER + "?text=" + encodeURIComponent("My location: " + u), "_blank");
+};
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && sharing && navigator.wakeLock) navigator.wakeLock.request("screen").then(l => wake = l).catch(() => {});
+});
+</script>
+</body>
+</html>
